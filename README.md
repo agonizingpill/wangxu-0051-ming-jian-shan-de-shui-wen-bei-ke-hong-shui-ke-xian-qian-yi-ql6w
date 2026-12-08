@@ -21,6 +21,34 @@ HTTP 网关 18630，FastAPI 19630，PostgreSQL 18130。Python 3.11 API 文档见
 
 IDW 使用 160 m 内且同测网的参照、距离平方倒数，入选至少四点且目标位于周边参照范围内。若与参照同点则直接使用其高度。留一平均绝对误差不得大于 0.12 m，现场离差不得大于 0.10 m，模型输入新增时须重算。数据为合成展陈演示，单位和状态见迁移 010/020 与 `domain/idw.py`、`domain/cards.py`。许可证见 LICENSE。
 
+## 批次拓抄本核底册（040）
+
+登记口收来的两组旧拓抄本，卡面测网（`survey`，可能写测网号 `SUR-NORTH` 或基准号 `DAT-1985`）、石号（`stone`）、拓号（`impression`）常对不齐。`domain/ledger.py` 按“相近编号常指同一洪水”聚类（拓号相同/相近、石号尾号邻近且同年），再用卡面证据裁决：
+
+- 证据一致的簇只出**一条对外主记录**（`ledger_main_records`，能对上 `flood_marks` 时沿用 `FM-1954` 等底册主号），其余抄本的原卡号与卡面三项原记编号全部进 `ledger_aliases`，按原号可查；
+- 测网基准分属不同测网、洪水年份互异、拓号/石号硬冲突的簇进**待核组**（`ledger_pending_groups` + 成员快照，原因码 `DATUM_CONFLICT`/`YEAR_CONFLICT`/`IMPRESSION_CONFLICT`/`STONE_CONFLICT`），不硬合，也不拆成新事件；
+- 核册按批次生成不可变**版本**（`ledger_versions`）：相同输入重试按 `input_hash` 复用同一版本（`reused=true`），不重复出版本或主记录；晚到更正以 `kind=correction` 补录后再核，另成下一版，旧版快照随时可查；
+- 已签迁刻与签卡可在签卡时带 `ledger_batch`/`ledger_version`（或事后 `POST /ledger/batches/{batch}/pins`）锚定**原版**；`GET /ledger/review/relocations/{code}` 与 `/ledger/review/cards/{card}` 永远按锚定版本复核，晚到更正产生新版不改变已签记录的复核依据。
+
+种子数据自带两个批次：`BATCH-GRP-01`（1954 组，四份初收 + 一张晚到更正卡，故有 v1/v2 两版，主记录 `FM-1954` 与演示迁刻同源）和 `BATCH-GRP-02`（`FM-1963`、`FM-1988` 两条主记录，以及 `PEND-GRP02-01` 的 1971/1972 三份冲突抄本）。主要接口（写操作仅 admin，读操作任意登录角色；`/batches...` 为 `/ledger/batches...` 的等价短路径）：
+
+```sh
+TOKEN=$(curl -s -X POST http://127.0.0.1:18630/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin-wangxu-demo"}' | jq -r .access_token)
+# 按批次查底册：当前版的主记录（含别名）与待核组
+curl -s http://127.0.0.1:18630/ledger/batches/BATCH-GRP-01 -H "Authorization: Bearer $TOKEN" | jq .
+# 查历史原版（晚到更正后的 v1 仍保留初收四份）
+curl -s http://127.0.0.1:18630/ledger/batches/BATCH-GRP-01/versions/1 -H "Authorization: Bearer $TOKEN" | jq .
+# 明早迁刻选石：任意原号 -> 主记录或待核组
+curl -s 'http://127.0.0.1:18630/ledger/resolve/WAX-1972?batch=BATCH-GRP-02' -H "Authorization: Bearer $TOKEN" | jq .
+# 新批次：录抄本 -> 核册（重试幂等）-> 晚到更正另成新版
+curl -s -X POST http://127.0.0.1:18630/ledger/batches -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"code":"BATCH-DEMO","title":"演示批次"}'
+curl -s -X POST http://127.0.0.1:18630/ledger/batches/BATCH-DEMO/copies -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"copy_code":"D-01","survey":"SUR-NORTH","stone":"STONE-1","impression":"WAX-2000","event_label":"2000年洪水","event_year":2000}'
+curl -s -X POST http://127.0.0.1:18630/ledger/batches/BATCH-DEMO/reconcile -H "Authorization: Bearer $TOKEN" | jq .
+```
+
 ## 目录结构
 
 ```text
@@ -39,10 +67,13 @@ IDW 使用 160 m 内且同测网的参照、距离平方倒数，入选至少四
 │   │   ├── idw.py                   用反距离加权插值估算刻线高程
 │   │   ├── interpolation_sheets.py  保存插值估计与误差复核单
 │   │   ├── field_checks.py          保存展台现场核测证据
+│   │   ├── ledger.py                批次抄本聚类归并、待核裁决、版本与原版锚定
+│   │   ├── ledger_routes.py         批次底册查询、录抄本、核册与签记录复核接口
 │   │   ├── tasks.py                 为 worker 注册本项目的异步任务
-│   │   └── seed.py                  准备业务演示数据
-│   ├── migrations/                  按编号执行的 PostgreSQL 迁移，覆盖河道底册、迁移工单与高程复证
-│   │   └── 001_core.sql             创建账号、审计事件和任务队列表
+│   │   └── seed.py                  准备业务演示数据（含两组旧拓抄本批次）
+│   ├── migrations/                  按编号执行的 PostgreSQL 迁移，覆盖河道底册、迁移工单、高程复证与批次核底册
+│   │   ├── 001_core.sql             创建账号、审计事件和任务队列表
+│   │   └── 040_batch_ledger.sql     批次、抄本、底册版本、主记录、别名、待核组与原版锚定表
 │   └── scripts/                     演示环境初始化命令
 │       └── seed_demo.py             初始化演示账号并导入业务样例
 ├── gateway/                         Nginx 网关配置

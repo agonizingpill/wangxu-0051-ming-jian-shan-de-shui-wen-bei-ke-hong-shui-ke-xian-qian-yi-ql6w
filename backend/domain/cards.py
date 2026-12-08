@@ -2,12 +2,15 @@
 from pydantic import BaseModel, Field
 
 from core.errors import DomainError
-from domain import benchmarks, interpolation_sheets, relocations, river_index
+from domain import benchmarks, interpolation_sheets, ledger, relocations, river_index
 
 
 class Card(BaseModel):
     sheet: int = Field(gt=0)
     card: str = Field(pattern=river_index.Code)
+    # 签卡时可把该迁刻 / 签卡锚定到某批次底册的指定原版；缺省锚定批次当前版本。
+    ledger_batch: str | None = Field(default=None, pattern=river_index.Code)
+    ledger_version: int | None = Field(default=None, ge=1)
 
 
 def sign(conn,code,body,actor):
@@ -27,11 +30,18 @@ def sign(conn,code,body,actor):
     if abs(computed["predicted_height"]-field["measured_height"])>.10:
         raise DomainError(409,"Field reading deviates from interpolated height")
     conn.execute("UPDATE relocations SET state='certified' WHERE code=%s",(code,))
-    return conn.execute(
+    card_row = conn.execute(
         "INSERT INTO inscription_cards(relocation,card,sheet,checked_height,reference_datum,signed_by) "
         "VALUES(%s,%s,%s,%s,%s,%s) RETURNING *",
         (code,body.card,body.sheet,field["measured_height"],computed["vertical_datum"],actor),
     ).fetchone()
+    if body.ledger_batch:
+        ledger.create_pin(
+            conn, body.ledger_batch,
+            ledger.PinIn(version_no=body.ledger_version, relocation=code, card=body.card),
+            actor,
+        )
+    return card_row
 
 
 def get(conn,code):
